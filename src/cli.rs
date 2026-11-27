@@ -810,7 +810,7 @@ fn print_help_with(cli: &Cli, sections: &[&str], long: bool, styles: Styles) {
         while let Some((_, arg)) = iter.next() {
             let body = render_arg_body(arg, styles);
             let pad = (cell + 2).saturating_sub(arg_body_width(arg)).max(2);
-            let help_text = arg.get_help().map(ToString::to_string).unwrap_or_default();
+            let help_text = arg.get_help().map_or_default(ToString::to_string);
             let help = colorize_help_metavars(&help_text, styles);
             let suffix = if arg.get_id().as_str() == default_mode {
                 format!(" {grey}(default){reset}")
