@@ -151,7 +151,7 @@ REP_CONFIG_PATH=./rep.toml rep foo bar
 
 ## File writes
 
-Writes use a temporary file in the destination directory followed by atomic replacement. Failures before replacement leave the original contents intact. The destination directory must allow creating and replacing files. Permissions and Unix ownership are preserved, or the write fails; platform-specific ACLs and extended attributes are not guaranteed to be preserved.
+Writes use a temporary file in the destination directory followed by atomic replacement. Failures before replacement leave the original contents intact. The destination directory must allow creating and replacing files. Permissions are preserved, except that the setuid and setgid bits are cleared. Unix ownership is preserved on a best-effort basis, as with `sed -i`; platform-specific ACLs and extended attributes are not guaranteed to be preserved.
 
 An explicitly supplied symlink updates its target and keeps the symlink. Replacing a file with multiple hard links updates the named file only; other links keep the original contents. Overlapping search paths and symlink aliases are deduplicated so each destination is processed once.
 

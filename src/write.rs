@@ -92,16 +92,37 @@ fn verify_contents(file: &mut File, expected: &[u8]) -> Result<()> {
 
 fn preserve_metadata(file: &File, original: &Metadata) -> io::Result<()> {
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt as _, fchown};
+    let permissions = {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, fchown};
 
         let actual = file.metadata()?;
         if actual.uid() != original.uid() || actual.gid() != original.gid() {
-            fchown(file, Some(original.uid()), Some(original.gid()))?;
+            preserve_ownership(original.uid(), original.gid(), |uid, gid| {
+                fchown(file, uid, gid)
+            });
         }
-    }
+        // The replacement may have a different owner or group, so it must not
+        // inherit the right to run as them.
+        fs::Permissions::from_mode(original.mode() & !0o6000)
+    };
+    #[cfg(not(unix))]
+    let permissions = original.permissions();
     // Ownership changes can clear permission bits, so copy permissions last.
-    file.set_permissions(original.permissions())
+    file.set_permissions(permissions)
+}
+
+/// Keep as much ownership as the caller may set: try the owner and group, then
+/// the group alone, and ignore failure. A writable file can belong to another
+/// user or to a group the caller is not a member of.
+#[cfg(unix)]
+fn preserve_ownership(
+    uid: u32,
+    gid: u32,
+    mut chown: impl FnMut(Option<u32>, Option<u32>) -> io::Result<()>,
+) {
+    if chown(Some(uid), Some(gid)).is_err() {
+        chown(None, Some(gid)).ok();
+    }
 }
 
 fn same_version(before: &Metadata, after: &Metadata) -> bool {
@@ -273,6 +294,74 @@ mod tests {
         assert_eq!(after.gid(), before.gid());
         assert_ne!(after.ino(), before.ino());
         assert_eq!(fs::read(&path).unwrap(), b"replacement\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ownership_falls_back_to_group_then_ignores_failure() {
+        let denied = || Err(io::Error::from(io::ErrorKind::PermissionDenied));
+
+        let mut calls = Vec::new();
+        preserve_ownership(1, 2, |uid, gid| {
+            calls.push((uid, gid));
+            Ok(())
+        });
+        assert_eq!(calls, [(Some(1), Some(2))]);
+
+        calls.clear();
+        preserve_ownership(1, 2, |uid, gid| {
+            calls.push((uid, gid));
+            denied()
+        });
+        assert_eq!(calls, [(Some(1), Some(2)), (None, Some(2))]);
+    }
+
+    /// Files created in `/tmp` on macOS inherit its `wheel` group, which
+    /// ordinary users cannot assign to a replacement elsewhere.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn foreign_group_does_not_prevent_commit() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, chown};
+
+        let (dir, path) = fixture();
+        let local = fs::metadata(&path).unwrap();
+        let foreign = NamedTempFile::new_in("/tmp").unwrap();
+        fs::write(foreign.path(), b"original\n").unwrap();
+        fs::set_permissions(foreign.path(), fs::Permissions::from_mode(0o664)).unwrap();
+        let before = foreign.as_file().metadata().unwrap();
+        // The temporary directory may share a group with `/tmp` or be on
+        // another volume, and a privileged runner may assign any group.
+        if before.dev() != local.dev() || before.gid() == local.gid() {
+            return;
+        }
+        match chown(&path, None, Some(before.gid())) {
+            Ok(()) => return,
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::PermissionDenied),
+        }
+        foreign.persist(&path).unwrap();
+
+        commit(&path, b"original\n", b"replacement\n").unwrap();
+
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(after.mode(), before.mode());
+        assert_eq!(after.uid(), before.uid());
+        assert_eq!(after.gid(), local.gid());
+        assert_eq!(fs::read(&path).unwrap(), b"replacement\n");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn successful_commit_clears_set_id_bits() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        for mode in [0o4751, 0o2751, 0o6751] {
+            let (_dir, path) = fixture();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            commit(&path, b"original\n", b"replacement\n").unwrap();
+            let after = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(after & 0o7777, 0o751, "original mode {mode:o}");
+        }
     }
 
     #[cfg(unix)]
